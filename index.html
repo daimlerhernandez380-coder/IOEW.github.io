@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Juego 2D - Mundo Infinito por Chunks</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: Arial, sans-serif; }
+        canvas { display: block; }
+        #ui {
+            position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+            display: flex; gap: 10px; background: rgba(0,0,0,0.5); padding: 10px; border-radius: 10px;
+        }
+        .slot {
+            width: 40px; height: 40px; border: 2px solid white; border-radius: 5px;
+            display: flex; justify-content: center; align-items: center; color: white;
+            font-weight: bold; text-shadow: 1px 1px 2px black; cursor: pointer;
+        }
+        .selected { border-color: yellow; transform: scale(1.1); }
+        #instructions {
+            position: absolute; top: 10px; left: 10px; color: white; background: rgba(0,0,0,0.5);
+            padding: 10px; border-radius: 5px; text-shadow: 1px 1px 2px black; pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="instructions">
+        <b>Controles:</b><br>
+        WASD / Flechas: Moverse<br>
+        Clic Izquierdo: Romper bloque<br>
+        Clic Derecho: Poner bloque<br>
+        Números 1-3: Seleccionar bloque
+    </div>
+    <div id="ui">
+        <div class="slot selected" id="slot-1" style="background: #8B4513;">1<br>Mad</div>
+        <div class="slot" id="slot-2" style="background: #808080;">2<br>Pied</div>
+        <div class="slot" id="slot-3" style="background: #F4A460;">3<br>Aren</div>
+    </div>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+
+        // Configuraciones del mundo
+        const TILE_SIZE = 40;
+        const CHUNK_SIZE = 16;
+        const CHUNK_PIXEL_SIZE = TILE_SIZE * CHUNK_SIZE;
+
+        // Tipos de Bloques
+        const BLOCKS = {
+            WATER: { id: 0, color: '#1E90FF', solid: true },
+            GRASS: { id: 1, color: '#228B22', solid: false },
+            SAND: { id: 2, color: '#F4A460', solid: false },
+            STONE: { id: 3, color: '#808080', solid: true },
+            WOOD: { id: 4, color: '#8B4513', solid: true },
+            DIRT: { id: 5, color: '#556B2F', solid: false } // Fondo al romper
+        };
+
+        // Variables del juego
+        let chunks = {};
+        let camera = { x: 0, y: 0 };
+        let selectedBlock = BLOCKS.WOOD.id;
+        let keys = {};
+        let mouse = { x: 0, y: 0, leftDown: false, rightDown: false };
+
+        // Jugador
+        const player = {
+            x: 0, y: 0,
+            width: 24, height: 24,
+            speed: 5, color: '#FF0000'
+        };
+
+        // --- SISTEMA DE GENERACIÓN (Ruido pseudo-aleatorio) ---
+        function noise(x, y) {
+            let n = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+            return n - Math.floor(n);
+        }
+
+        function generateChunk(cx, cy) {
+            let tiles = new Array(CHUNK_SIZE * CHUNK_SIZE);
+            for (let y = 0; y < CHUNK_SIZE; y++) {
+                for (let x = 0; x < CHUNK_SIZE; x++) {
+                    let worldX = (cx * CHUNK_SIZE) + x;
+                    let worldY = (cy * CHUNK_SIZE) + y;
+                    
+                    // Generación procedural básica
+                    let height = Math.sin(worldX * 0.1) + Math.cos(worldY * 0.1) + noise(worldX, worldY) * 0.5;
+                    
+                    let type = BLOCKS.GRASS.id;
+                    if (height < -0.5) type = BLOCKS.WATER.id;
+                    else if (height < -0.3) type = BLOCKS.SAND.id;
+                    else if (height > 1.2) type = BLOCKS.STONE.id;
+                    else if (noise(worldX, worldY) > 0.95) type = BLOCKS.STONE.id; // Piedras sueltas
+
+                    tiles[y * CHUNK_SIZE + x] = type;
+                }
+            }
+            return { cx, cy, tiles };
+        }
+
+        function getChunkKey(cx, cy) { return `${cx},${cy}`; }
+
+        function loadChunks() {
+            let playerChunkX = Math.floor(player.x / CHUNK_PIXEL_SIZE);
+            let playerChunkY = Math.floor(player.y / CHUNK_PIXEL_SIZE);
+            
+            // Cargar chunks alrededor del jugador (Radio de visión)
+            let viewDistance = 2; 
+            for (let y = -viewDistance; y <= viewDistance; y++) {
+                for (let x = -viewDistance; x <= viewDistance; x++) {
+                    let cx = playerChunkX + x;
+                    let cy = playerChunkY + y;
+                    let key = getChunkKey(cx, cy);
+                    if (!chunks[key]) {
+                        chunks[key] = generateChunk(cx, cy);
+                    }
+                }
+            }
+        }
+
+        // --- INTERACCIÓN Y COLISIONES ---
+        function getTileAt(worldX, worldY) {
+            let cx = Math.floor(worldX / CHUNK_PIXEL_SIZE);
+            let cy = Math.floor(worldY / CHUNK_PIXEL_SIZE);
+            let chunk = chunks[getChunkKey(cx, cy)];
+            if (!chunk) return null;
+
+            let tx = Math.floor((worldX % CHUNK_PIXEL_SIZE + CHUNK_PIXEL_SIZE) % CHUNK_PIXEL_SIZE / TILE_SIZE);
+            let ty = Math.floor((worldY % CHUNK_PIXEL_SIZE + CHUNK_PIXEL_SIZE) % CHUNK_PIXEL_SIZE / TILE_SIZE);
+            return { chunk, index: ty * CHUNK_SIZE + tx, id: chunk.tiles[ty * CHUNK_SIZE + tx] };
+        }
+
+        function setTileAt(worldX, worldY, blockId) {
+            let tileData = getTileAt(worldX, worldY);
+            if (tileData && tileData.chunk) {
+                // No se puede modificar el agua
+                if (tileData.id !== BLOCKS.WATER.id) {
+                    tileData.chunk.tiles[tileData.index] = blockId;
+                }
+            }
+        }
+
+        function isSolid(x, y) {
+            let tileData = getTileAt(x, y);
+            if (!tileData) return false;
+            let block = Object.values(BLOCKS).find(b => b.id === tileData.id);
+            return block ? block.solid : false;
+        }
+
+        // --- CONTROLES ---
+        window.addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; });
+        window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+        
+        // Selección de inventario
+        window.addEventListener('keydown', e => {
+            if(e.key === '1') { selectedBlock = BLOCKS.WOOD.id; updateUI(1); }
+            if(e.key === '2') { selectedBlock = BLOCKS.STONE.id; updateUI(2); }
+            if(e.key === '3') { selectedBlock = BLOCKS.SAND.id; updateUI(3); }
+        });
+
+        function updateUI(slot) {
+            document.querySelectorAll('.slot').forEach(el => el.classList.remove('selected'));
+            document.getElementById('slot-' + slot).classList.add('selected');
+        }
+
+        // Ratón
+        window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+        window.addEventListener('mousedown', e => {
+            if (e.button === 0) mouse.leftDown = true;
+            if (e.button === 2) mouse.rightDown = true;
+        });
+        window.addEventListener('mouseup', e => {
+            if (e.button === 0) mouse.leftDown = false;
+            if (e.button === 2) mouse.rightDown = false;
+        });
+        window.addEventListener('contextmenu', e => e.preventDefault()); // Evitar menú de clic derecho
+
+        // --- BUCLE PRINCIPAL ---
+        function update() {
+            // Movimiento con colisiones (Deslizamiento en paredes)
+            let dx = 0; let dy = 0;
+            if (keys['w'] || keys['arrowup']) dy -= player.speed;
+            if (keys['s'] || keys['arrowdown']) dy += player.speed;
+            if (keys['a'] || keys['arrowleft']) dx -= player.speed;
+            if (keys['d'] || keys['arrowright']) dx += player.speed;
+
+            if (dx !== 0 && !isSolid(player.x + dx + (dx>0?player.width:0), player.y) && 
+                            !isSolid(player.x + dx + (dx>0?player.width:0), player.y + player.height)) {
+                player.x += dx;
+            }
+            if (dy !== 0 && !isSolid(player.x, player.y + dy + (dy>0?player.height:0)) && 
+                            !isSolid(player.x + player.width, player.y + dy + (dy>0?player.height:0))) {
+                player.y += dy;
+            }
+
+            // Minar y Construir
+            let worldMouseX = mouse.x + camera.x;
+            let worldMouseY = mouse.y + camera.y;
+
+            // Evitar minar debajo del jugador
+            let dist = Math.hypot(worldMouseX - (player.x + player.width/2), worldMouseY - (player.y + player.height/2));
+            if (dist < 200) { // Rango de alcance
+                if (mouse.leftDown) setTileAt(worldMouseX, worldMouseY, BLOCKS.DIRT.id);
+                if (mouse.rightDown) setTileAt(worldMouseX, worldMouseY, selectedBlock);
+            }
+
+            // Actualizar cámara (centrada en el jugador)
+            camera.x = player.x - canvas.width / 2 + player.width / 2;
+            camera.y = player.y - canvas.height / 2 + player.height / 2;
+
+            loadChunks();
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // Dibujar Chunks
+            let playerChunkX = Math.floor(player.x / CHUNK_PIXEL_SIZE);
+            let playerChunkY = Math.floor(player.y / CHUNK_PIXEL_SIZE);
+
+            for (let key in chunks) {
+                let chunk = chunks[key];
+                // Solo dibujar chunks visibles en pantalla
+                if (Math.abs(chunk.cx - playerChunkX) <= 2 && Math.abs(chunk.cy - playerChunkY) <= 2) {
+                    for (let i = 0; i < chunk.tiles.length; i++) {
+                        let tx = i % CHUNK_SIZE;
+                        let ty = Math.floor(i / CHUNK_SIZE);
+                        let screenX = (chunk.cx * CHUNK_PIXEL_SIZE) + (tx * TILE_SIZE) - camera.x;
+                        let screenY = (chunk.cy * CHUNK_PIXEL_SIZE) + (ty * TILE_SIZE) - camera.y;
+
+                        // Optimización: No dibujar si está fuera de la pantalla
+                        if (screenX > -TILE_SIZE && screenX < canvas.width && screenY > -TILE_SIZE && screenY < canvas.height) {
+                            let blockId = chunk.tiles[i];
+                            let blockDef = Object.values(BLOCKS).find(b => b.id === blockId);
+                            
+                            ctx.fillStyle = blockDef ? blockDef.color : '#000';
+                            ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                            
+                            // Bordes para los bloques sólidos construidos
+                            if (blockId === BLOCKS.WOOD.id || blockId === BLOCKS.STONE.id) {
+                                ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+                                ctx.strokeRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dibujar Jugador
+            ctx.fillStyle = player.color;
+            ctx.fillRect(player.x - camera.x, player.y - camera.y, player.width, player.height);
+            
+            // Borde negro al jugador para que se note
+            ctx.strokeStyle = '#000';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(player.x - camera.x, player.y - camera.y, player.width, player.height);
+
+            // Resaltar bloque donde apunta el ratón
+            let hoverWorldX = mouse.x + camera.x;
+            let hoverWorldY = mouse.y + camera.y;
+            let tileX = Math.floor(hoverWorldX / TILE_SIZE) * TILE_SIZE;
+            let tileY = Math.floor(hoverWorldY / TILE_SIZE) * TILE_SIZE;
+            
+            let dist = Math.hypot(hoverWorldX - (player.x + player.width/2), hoverWorldY - (player.y + player.height/2));
+            if (dist < 200) {
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(tileX - camera.x, tileY - camera.y, TILE_SIZE, TILE_SIZE);
+            }
+        }
+
+        function loop() {
+            update();
+            draw();
+            requestAnimationFrame(loop);
+        }
+
+        // Ajustar pantalla al redimensionar
+        window.addEventListener('resize', () => {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        });
+
+        // Iniciar
+        loadChunks();
+        loop();
+    </script>
+</body>
+</html>
